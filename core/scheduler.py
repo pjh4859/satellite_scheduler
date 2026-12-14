@@ -2,6 +2,7 @@ import os
 import sys
 from datetime import datetime, timezone, timedelta
 from skyfield.api import load, wgs84, EarthSatellite
+from core.pass_filters import (STATUS_LOW_ELEVATION, STATUS_SHORT_DURATION, STATUS_SHIFT_BLOCKED)
 
 # ==============================================================================
 # [유틸리티] PyInstaller 번들 실행 환경 대응 리소스 경로 탐색 함수
@@ -486,6 +487,9 @@ def calculate_passes(tle_data, station_configs, start_dt, end_dt, min_el, min_du
                      equalize_target_sats=None, min_pass_targets=None, max_pass_targets=None,
                      is_pass_eligible=None, antenna_overrides=None, progress_callback=None):
     """
+    :param min_el: 최소 앙각 "필터". AOS/LOS 계산에는 쓰이지 않고(항상 0° 기준), 최대 고도각이
+                 이 값 미만인 패스를 'Low Elevation Filtered' 상태로 제외 처리하는 데만 사용됩니다.
+    :param min_dur: 최소 지속시간 필터(초). 지평선 기준 지속시간이 이 값 미만이면 'Short Duration Filtered'.
     :param min_pass_targets: 위성별 개별 최소 보장 패스 (예: {'NEONSAT1': 0, 'NEONSAT-1A': 2})
     :param max_pass_targets: 위성별 개별 최대 제한 패스 (예: {'NEONSAT1': 5, 'NEONSAT-1A': 0(상한 없음)})
     :param is_pass_eligible: 💡 [기능2 후속 개선] pass dict 1개를 받아 "이 패스가 애초에 선택 후보가
@@ -536,6 +540,7 @@ def calculate_passes(tle_data, station_configs, start_dt, end_dt, min_el, min_du
         station_rx_capacity[st_name] = build_capacity_lookup(base_rx, overrides_for_station, "rx_capacity")
 
     raw_passes = []
+    filtered_passes = []  # 앙각/지속시간 필터에 걸린 패스 (경합에 참여하지 않음)
 
     # 💡 [성능 개선] 모든 위성이 동일한 분석 기간(t0~t1)을 쓰므로, 60초 간격 시각 배열도
     #    위성마다 새로 만들 필요 없이 딱 한 번만 만들어서 재사용합니다.
@@ -565,7 +570,9 @@ def calculate_passes(tle_data, station_configs, start_dt, end_dt, min_el, min_du
         )
             
         for gs_name, gs_loc in stations.items():
-            times, events = satellite.find_events(gs_loc, t0, t1, altitude_degrees=min_el)
+            # 💡 [변경] AOS/LOS는 항상 지평선(앙각 0°) 기준으로 계산합니다.
+            #    사용자가 설정한 min_el(최소 앙각)은 아래에서 '필터'로만 사용합니다.
+            times, events = satellite.find_events(gs_loc, t0, t1, altitude_degrees=0.0)
             current_pass = {}
             for t, event in zip(times, events):
                 if event == 0:
@@ -578,20 +585,31 @@ def calculate_passes(tle_data, station_configs, start_dt, end_dt, min_el, min_du
                     current_pass['los'] = t.utc_datetime()
                     duration = (current_pass['los'] - current_pass['aos']).total_seconds()
                     
-                    if duration >= min_dur:
-                        pass_no = get_orbit_number(current_pass['aos'], orbit_timeline, default_start_pass=start_pass_no)
-                        raw_passes.append({
-                            'satellite': f"{sat_name}({norad_id})",
-                            'station': gs_name,
-                            'aos': current_pass['aos'],
-                            'los': current_pass['los'],
-                            'duration': round(duration, 1),
-                            'max_el': round(current_pass.get('max_el', 0.0), 2),
-                            'conflict_group': None,
-                            'selected': True,
-                            'status': "Normal",
-                            'pass_no': pass_no
-                        })
+                    pass_no = get_orbit_number(current_pass['aos'], orbit_timeline, default_start_pass=start_pass_no)
+                    max_el_val = round(current_pass.get('max_el', 0.0), 2)
+                    new_pass = {
+                        'satellite': f"{sat_name}({norad_id})",
+                        'station': gs_name,
+                        'aos': current_pass['aos'],
+                        'los': current_pass['los'],
+                        'duration': round(duration, 1),
+                        'max_el': max_el_val,
+                        'conflict_group': None,
+                        'selected': True,
+                        'status': "Normal",
+                        'pass_no': pass_no
+                    }
+                    # 💡 [변경] 앙각/지속시간 조건은 "AOS/LOS 계산 기준"이 아니라 "필터"입니다.
+                    #    필터에 걸린 패스는 버리지 않고 상태만 붙여서 따로 모아두었다가
+                    #    마지막에 결과에 합칩니다 (충돌 판정/자원 경합에는 참여하지 않음).
+                    if max_el_val < min_el:
+                        new_pass.update(selected=False, status=STATUS_LOW_ELEVATION)
+                        filtered_passes.append(new_pass)
+                    elif duration < min_dur:
+                        new_pass.update(selected=False, status=STATUS_SHORT_DURATION)
+                        filtered_passes.append(new_pass)
+                    else:
+                        raw_passes.append(new_pass)
                     current_pass = {}
 
         # 💡 [성능/UX 개선] 이 위성(궤도 전파 + 모든 지상국 패스 탐색)이 끝날 때마다 진행률 보고
@@ -603,7 +621,8 @@ def calculate_passes(tle_data, station_configs, start_dt, end_dt, min_el, min_du
                 pass  # 진행률 콜백에서 문제가 생겨도 실제 계산 자체는 절대 중단되면 안 됨
 
     if not raw_passes:
-        return []
+        filtered_passes.sort(key=lambda x: (x['aos'], x['station']))
+        return filtered_passes
 
     raw_groups = []
     for gs_name in stations.keys():
@@ -675,7 +694,7 @@ def calculate_passes(tle_data, station_configs, start_dt, end_dt, min_el, min_du
         for p in ineligible:
             p['selected'] = False
             p['conflict_group'] = None
-            p['status'] = "Shift Hours Blocked"
+            p['status'] = STATUS_SHIFT_BLOCKED
         calculated_passes.extend(ineligible)  # 자격 없는 패스는 여기서 바로 결과에 반영 (아래 로직과 무관)
 
         if not eligible:
@@ -749,5 +768,6 @@ def calculate_passes(tle_data, station_configs, start_dt, end_dt, min_el, min_du
 
         calculated_passes.extend(g)
 
+    calculated_passes.extend(filtered_passes)  # 필터로 제외된 패스도 목록에 포함 (상태로 사유 표시)
     calculated_passes.sort(key=lambda x: (x['aos'], x['station']))
     return calculated_passes

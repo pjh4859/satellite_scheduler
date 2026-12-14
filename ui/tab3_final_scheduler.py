@@ -12,6 +12,7 @@ from PyQt6.QtGui import QColor, QDesktopServices
 
 from core.color_manager import color_manager
 from core.exporter import export_final_schedule_to_csv, export_final_schedule_to_excel
+from core.timezone_manager import tz_manager, to_kst_string
 from core.plan_parser import normalize_sat_name
 from core.scheduler import build_capacity_lookup
 
@@ -777,15 +778,15 @@ class FinalSchedulerTab(QWidget):
             if new_rem: pass_item["remark"] = new_rem
 
             self.final_table.setItem(row, 1, QTableWidgetItem(new_sat))
-            self.final_table.setItem(row, 7, QTableWidgetItem(new_status))
-            self.final_table.setItem(row, 8, QTableWidgetItem(new_act))
-            self.final_table.setItem(row, 9, QTableWidgetItem(pass_item.get("remark", "")))
+            self.final_table.setItem(row, 7 + self._kst_offset(), QTableWidgetItem(new_status))
+            self.final_table.setItem(row, 8 + self._kst_offset(), QTableWidgetItem(new_act))
+            self.final_table.setItem(row, 9 + self._kst_offset(), QTableWidgetItem(pass_item.get("remark", "")))
             self.refresh_table_colors()
 
     # --------------------------------------------------------------------------
     # UI 표 세팅 및 파스텔톤 색상 바인딩 (10개 컬럼)
     # --------------------------------------------------------------------------
-    def populate_final_table_ui(self):
+    def _populate_final_table_ui_base(self):
         self.final_table.setRowCount(0)
         self.final_table.setRowCount(len(self.final_schedule_data))
         for row_idx, item in enumerate(self.final_schedule_data):
@@ -829,7 +830,7 @@ class FinalSchedulerTab(QWidget):
         if not self.final_schedule_data: return
         path, _ = QFileDialog.getSaveFileName(self, "Save Final Integrated CSV", self.final_output_dir, "CSV Files (*.csv)")
         if path:
-            export_final_schedule_to_csv(path, self.final_schedule_data)
+            export_final_schedule_to_csv(path, self.final_schedule_data, include_kst=tz_manager.show_kst_alongside)
             QMessageBox.information(self, "Export Success", "CSV Timeline exported successfully to final_output.")
 
     def click_export_excel(self):
@@ -840,6 +841,65 @@ class FinalSchedulerTab(QWidget):
             export_final_schedule_to_excel(
                 path, self.final_schedule_data, color_mode,
                 station_data=getattr(self.main_app, 'station_data', None),
-                antenna_overrides=getattr(self.main_app, 'antenna_overrides', None)
-            )
+                antenna_overrides=getattr(self.main_app, 'antenna_overrides', None), include_kst=tz_manager.show_kst_alongside)
             QMessageBox.information(self, "Export Success", "Integrated Excel sheet saved successfully to final_output.")
+
+    # ==========================================================================
+    # 💡 UTC + KST 동시 표시 (Tab1의 표시 방식 선택과 연동)
+    # ==========================================================================
+    def _kst_offset(self):
+        """KST 열이 끼어 있으면 Duration 이후 열들이 2칸 뒤로 밀립니다."""
+        return 2 if getattr(self, '_kst_cols_inserted', False) else 0
+
+    def populate_final_table_ui(self, *_args):
+        # 이전에 끼워 넣은 KST 열이 있으면 먼저 제거해서 기본 10열 상태로 되돌린 뒤 원래 로직으로 채움
+        if getattr(self, '_kst_cols_inserted', False):
+            self.final_table.removeColumn(6)
+            self.final_table.removeColumn(5)
+            self._kst_cols_inserted = False
+        if not hasattr(self, '_orig_time_headers'):
+            h3, h4 = self.final_table.horizontalHeaderItem(3), self.final_table.horizontalHeaderItem(4)
+            self._orig_time_headers = (h3.text() if h3 else "AOS", h4.text() if h4 else "LOS")
+        self._populate_final_table_ui_base()
+        if tz_manager.show_kst_alongside and self.final_table.rowCount() > 0:
+            self._insert_kst_columns()
+        self._update_time_headers()
+        self._apply_final_resize_modes()
+
+    def _insert_kst_columns(self):
+        """LOS(UTC) 바로 뒤에 AOS(KST), LOS(KST) 열 삽입 (순서: UTC AOS, UTC LOS, KST AOS, KST LOS)"""
+        self.final_table.insertColumn(5)
+        self.final_table.insertColumn(6)
+        self._kst_cols_inserted = True
+        for row in range(min(self.final_table.rowCount(), len(self.final_schedule_data))):
+            item = self.final_schedule_data[row]
+            src = self.final_table.item(row, 4)   # LOS(UTC) 셀의 색/서식을 그대로 따라감
+            for col, key in ((5, "aos"), (6, "los")):
+                cell = QTableWidgetItem(to_kst_string(item.get(key)))
+                if src is not None:
+                    cell.setBackground(src.background())
+                    cell.setForeground(src.foreground())
+                    cell.setFont(src.font())
+                    cell.setFlags(src.flags())
+                self.final_table.setItem(row, col, cell)
+
+    def _update_time_headers(self):
+        if getattr(self, '_kst_cols_inserted', False):
+            labels = {3: "AOS (UTC)", 4: "LOS (UTC)", 5: "AOS (KST)", 6: "LOS (KST)"}
+        else:
+            labels = {3: self._orig_time_headers[0], 4: self._orig_time_headers[1]}
+        for col, text in labels.items():
+            self.final_table.setHorizontalHeaderItem(col, QTableWidgetItem(text))
+
+    def _apply_final_resize_modes(self):
+        header = self.final_table.horizontalHeader()
+        for c in range(self.final_table.columnCount()):
+            header.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+        off = self._kst_offset()
+        header.setSectionResizeMode(8 + off, QHeaderView.ResizeMode.Stretch)   # Activity
+        header.setSectionResizeMode(9 + off, QHeaderView.ResizeMode.Stretch)   # Remark
+
+    def on_timezone_mode_changed(self):
+        """Tab1에서 시간 표시 방식(UTC / KST / UTC+KST)이 바뀌면 호출됩니다."""
+        if getattr(self, 'final_schedule_data', None):
+            self.populate_final_table_ui()

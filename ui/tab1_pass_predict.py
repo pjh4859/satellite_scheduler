@@ -15,6 +15,10 @@ from core.exporter import export_to_csv, export_to_yaml, export_to_excel_with_co
 from core.tle_fetcher import search_satellites_from_celestrak, download_tle_by_norad_id
 from core.config_manager import config_manager
 from core.timezone_manager import tz_manager
+from core.timezone_manager import to_kst_string
+from core.pass_filters import is_filtered_pass, is_hidden_when_hide_filtered
+
+DUAL_TZ_TEXT = "UTC + KST (동시 표시)"
 from core.schedule_processor import assign_conflict_groups
 from core.conflict_resolver import resolve_conflicts
 
@@ -264,6 +268,17 @@ class PassPredictTab(QWidget):
         self.chk_highlight_conflict.toggled.connect(self.populate_table)
         select_all_layout.addWidget(self.chk_highlight_conflict)
 
+        # 💡 UTC 옆에 KST를 함께 표시하는 모드 + 필터로 제외된 패스 숨기기 옵션
+        if self.combo_tz.findText(DUAL_TZ_TEXT) < 0:
+            self.combo_tz.addItem(DUAL_TZ_TEXT)
+        self.chk_hide_filtered = QCheckBox("필터 제외 패스 숨기기")
+        self.chk_hide_filtered.setToolTip("근무시간 / 최소 앙각 / 최소 지속시간 필터에 걸려 제외된 패스를 목록에서 숨깁니다.\n"
+                                          "숨겨진 상태에서 '전체 선택'을 누르면 보이는 패스만 선택됩니다.")
+        self.chk_hide_filtered.setChecked(True)
+        self.chk_hide_filtered.setStyleSheet("font-weight: bold; color: #455A64;")
+        self.chk_hide_filtered.toggled.connect(self.apply_filtered_row_visibility)
+        select_all_layout.addWidget(self.chk_hide_filtered)
+
         group_color = QGroupBox("Color Mode")
         layout_color = QHBoxLayout(group_color)
         
@@ -354,7 +369,7 @@ class PassPredictTab(QWidget):
     # --------------------------------------------------------------------------
     # ⏰ 실시간 카운트다운 & 타임존 이벤트
     # --------------------------------------------------------------------------
-    def on_timezone_changed(self, idx):
+    def _on_timezone_changed_base(self, idx):
         selected_tz = "KST" if idx == 1 else "UTC"
         tz_manager.set_timezone(selected_tz)
         tz_str = tz_manager.current_tz
@@ -767,6 +782,8 @@ class PassPredictTab(QWidget):
             "max_pass_targets": self.max_pass_targets,
             "color_mode": self.color_mode,
             "display_tz": tz_manager.current_tz,
+            "display_tz_mode": tz_manager.display_mode,
+            "hide_filtered_passes": self.chk_hide_filtered.isChecked(),
             "auto_resolve_weights": getattr(self, 'auto_resolve_weights', None),
             "auto_resolve_priorities": getattr(self, 'auto_resolve_priorities', None),
             "auto_resolve_excluded_stations": getattr(self, 'auto_resolve_excluded_stations', [])
@@ -880,11 +897,8 @@ class PassPredictTab(QWidget):
             else:
                 self.radio_color_station.setChecked(True)
 
-            saved_tz = tab1_cfg.get("display_tz", "UTC")
-            if saved_tz == "KST":
-                self.combo_tz.setCurrentIndex(1)
-            else:
-                self.combo_tz.setCurrentIndex(0)
+            self._set_display_mode_ui(tab1_cfg.get("display_tz_mode") or tab1_cfg.get("display_tz", "UTC"))
+            self.chk_hide_filtered.setChecked(bool(tab1_cfg.get("hide_filtered_passes", True)))
         finally:
             self.blockSignals(False)
             self.is_restoring = False
@@ -1255,7 +1269,7 @@ class PassPredictTab(QWidget):
         self.lbl_summary_bar.setText(summary_text)
         self.update_tx_warning_banner()
 
-    def populate_table(self):
+    def _populate_table_base(self):
         if getattr(self.main_app, 'is_populating', False): return
         self.table.setRowCount(0)
         if not self.main_app.calculated_passes: return
@@ -1326,7 +1340,7 @@ class PassPredictTab(QWidget):
             QMessageBox.warning(self, "Warning", "Please calculate or import pass schedule first.")
             return
         dialog = GanttChartDialog(
-            calculated_passes=self.main_app.calculated_passes,
+            calculated_passes=self._visible_passes(),
             color_mode=self.color_mode,
             parent=self
         )
@@ -1398,7 +1412,7 @@ class PassPredictTab(QWidget):
     def click_export_csv(self):
         if not self.main_app.calculated_passes: return
         path, _ = QFileDialog.getSaveFileName(self, "Save CSV Schedule", self.pass_output_dir, "CSV Files (*.csv)")
-        if path: export_to_csv(path, self.main_app.calculated_passes)
+        if path: export_to_csv(path, self.main_app.calculated_passes, include_kst=tz_manager.show_kst_alongside)
     
     def click_export_yaml(self):
         if not self.main_app.calculated_passes: return
@@ -1409,14 +1423,15 @@ class PassPredictTab(QWidget):
                 path, self.main_app.calculated_passes,
                 all_passes=getattr(self.main_app, 'calculated_passes', None),
                 station_data=getattr(self.main_app, 'station_data', None),
-                antenna_overrides=getattr(self.main_app, 'antenna_overrides', None)
-            )
+                antenna_overrides=getattr(self.main_app, 'antenna_overrides', None), include_kst=tz_manager.show_kst_alongside)
 
     def set_all_checkboxes(self, check_state):
         if not self.main_app.calculated_passes: return
         self.main_app.is_populating = True
         target_state = Qt.CheckState.Checked if check_state else Qt.CheckState.Unchecked
         for r in range(self.table.rowCount()):
+            if self.table.isRowHidden(r):
+                continue  # 💡 숨겨진 행(필터 제외 패스)은 전체 선택/해제 대상에서 제외 - 보이는 것만 적용
             item = self.table.item(r, 0)
             if item:
                 item.setCheckState(target_state)
@@ -1434,9 +1449,95 @@ class PassPredictTab(QWidget):
             success, msg = export_to_excel_with_color(
                 path, self.main_app.calculated_passes,
                 station_data=getattr(self.main_app, 'station_data', None),
-                antenna_overrides=getattr(self.main_app, 'antenna_overrides', None)
-            )
+                antenna_overrides=getattr(self.main_app, 'antenna_overrides', None), include_kst=tz_manager.show_kst_alongside)
             if success:
                 QMessageBox.information(self, "Export Success", "Excel file generated successfully!")
             else:
                 QMessageBox.critical(self, "Export Error", f"Failed to save Excel file:\n{msg}")
+
+    # ==========================================================================
+    # 💡 UTC + KST 동시 표시 / 필터로 제외된 패스 숨기기
+    # ==========================================================================
+    def _display_mode_from_combo(self):
+        text = self.combo_tz.currentText()
+        if text == DUAL_TZ_TEXT:
+            return "UTC+KST"
+        return "KST" if text.upper().startswith("KST") else "UTC"
+
+    def _set_display_mode_ui(self, mode):
+        """저장된 표시 방식("UTC"/"KST"/"UTC+KST")을 콤보박스에 반영"""
+        if mode == "UTC+KST":
+            idx = self.combo_tz.findText(DUAL_TZ_TEXT)
+        elif mode == "KST":
+            idx = 1
+        else:
+            idx = 0
+        self.combo_tz.setCurrentIndex(max(idx, 0))
+
+    def on_timezone_changed(self, *args):
+        # 기존 단일 타임존(UTC/KST) 전환 로직을 먼저 실행하고,
+        # "UTC + KST"는 UTC를 기준 시간축으로 두고 KST 열을 덧붙이는 모드이므로 이어서 상태를 맞춥니다.
+        try:
+            self._on_timezone_changed_base(*args)
+        except TypeError:
+            self._on_timezone_changed_base()
+        tz_manager.set_display_mode(self._display_mode_from_combo())
+        self.populate_table()
+        tab3 = getattr(self.main_app, 'tab3', None)
+        if tab3 is not None and hasattr(tab3, 'on_timezone_mode_changed'):
+            tab3.on_timezone_mode_changed()
+
+    def populate_table(self, *_args):
+        # 이전에 끼워 넣은 KST 열이 있으면 제거해서 기본 9열 상태로 되돌린 뒤 원래 로직으로 채웁니다.
+        if getattr(self, '_kst_cols_inserted', False):
+            self.table.removeColumn(7)
+            self.table.removeColumn(6)
+            self._kst_cols_inserted = False
+        self._populate_table_base()
+        if tz_manager.show_kst_alongside and self.table.rowCount() > 0:
+            self._insert_kst_columns()
+        self._update_time_headers()
+        self.apply_filtered_row_visibility()
+
+    def _insert_kst_columns(self):
+        """LOS(UTC) 열 바로 뒤에 AOS(KST), LOS(KST) 열을 끼워 넣습니다 (순서: UTC AOS, UTC LOS, KST AOS, KST LOS)."""
+        self.table.insertColumn(6)
+        self.table.insertColumn(7)
+        self._kst_cols_inserted = True
+        passes = self.main_app.calculated_passes
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(6, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(7, QHeaderView.ResizeMode.ResizeToContents)
+        for row in range(min(self.table.rowCount(), len(passes))):
+            p = passes[row]
+            src = self.table.item(row, 5)   # LOS(UTC) 셀의 색/서식/속성을 그대로 따라감
+            for col, dt in ((6, p['aos']), (7, p['los'])):
+                item = QTableWidgetItem(tz_manager.format_kst(dt))
+                if src is not None:
+                    item.setBackground(src.background())
+                    item.setForeground(src.foreground())
+                    item.setFont(src.font())
+                    item.setFlags(src.flags())
+                self.table.setItem(row, col, item)
+
+    def _update_time_headers(self):
+        if self.table.columnCount() == 11:
+            labels = {4: "AOS (UTC)", 5: "LOS (UTC)", 6: "AOS (KST)", 7: "LOS (KST)"}
+        else:
+            tz = tz_manager.current_tz
+            labels = {4: f"AOS ({tz})", 5: f"LOS ({tz})"}
+        for col, text in labels.items():
+            self.table.setHorizontalHeaderItem(col, QTableWidgetItem(text))
+
+    def _is_pass_hidden(self, p):
+        return self.chk_hide_filtered.isChecked() and is_hidden_when_hide_filtered(p)
+
+    def apply_filtered_row_visibility(self, *_args):
+        """'필터 제외 패스 숨기기' 상태에 맞춰 행을 숨기거나 보여줍니다 (행 순서/인덱스는 그대로 유지)."""
+        passes = self.main_app.calculated_passes or []
+        for r in range(min(self.table.rowCount(), len(passes))):
+            self.table.setRowHidden(r, self._is_pass_hidden(passes[r]))
+
+    def _visible_passes(self):
+        """현재 화면에 보이는 패스들 (간트 차트 등 다른 화면에 넘길 때 사용)"""
+        return [p for p in (self.main_app.calculated_passes or []) if not self._is_pass_hidden(p)]

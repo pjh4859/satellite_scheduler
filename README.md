@@ -20,6 +20,7 @@
 - **발사 분리 벡터(Separation Vector) TLE 생성**: 발사체 분리 궤도 벡터로부터 가상 TLE 자동 모델링
 - **⚡ 벡터화된 궤도 전파**: 궤도 회차 번호 계산을 numpy 벡터 연산으로 처리하여, 기존 대비 최대 **9배 이상 빠른** 스케줄 계산 속도 제공 (1주일 분석 기준 약 18초 → 약 2초)
 - **📊 실시간 진행률 표시**: 계산 중인 위성 수 / 전체 위성 수를 진행 표시줄로 실시간 확인 가능
+- **지평선 기준 AOS/LOS**: AOS/LOS는 항상 앙각 0° 기준으로 계산하고, 최소 앙각·최소 지속시간은 "필터"로만 적용 (필터에 걸린 패스는 사유가 상태로 표시되며, 설정한 최소 앙각을 바꿔도 AOS/LOS 시각은 변하지 않음)
 
 ### 2. 지상국 안테나 자원 관리 (Ground Station Antenna Resource Management)
 
@@ -36,6 +37,7 @@
 - **요일 마스크(Day-of-Week Mask)**: 특정 Phase별 평일/주말 선택 적용
 - **24/7 지상국 예외(Exemption)**: 무인 자동화/해외 네트워크 지상국은 근무 시간 제약 없이 24시간 가동
 - **차점자 자동 승격**: 근무시간 밖 후보 때문에 그 시간대가 통째로 비는 대신, 근무시간 안의 차점자가 자동으로 슬롯을 차지
+- **필터 제외 패스 숨기기**: 근무시간 / 최소 앙각 / 최소 지속시간 필터로 제외된 패스를 목록에서 숨길 수 있으며, 숨긴 상태에서는 `전체 선택`이 보이는 패스에만 적용
 
 ### 4. 지능형 자원 할당 및 충돌 해결 (Fairness & Auto-Resolve)
 
@@ -56,6 +58,7 @@
 
 - **컬러링 Excel (.xlsx)**: 지상국/위성별 테마 색상 및 충돌 하이라이트 반영, 지상국 용량 정보 별도 시트 포함
 - **CSV / YAML 지원**: 외부 지상국 제어 시스템 및 자동화 툴 연동 (YAML은 계산 당시의 지상국 용량 스냅샷도 함께 기록)
+- **UTC + KST 동시 표시**: 시간대 선택에서 `UTC + KST (동시 표시)`를 고르면 패스 표(Tab1), 최종 스케줄 표(Tab3), CSV/Excel/YAML 내보내기에 UTC 옆에 KST 시각을 함께 기록 (AOS(UTC) → LOS(UTC) → AOS(KST) → LOS(KST) 순, 선택하지 않으면 UTC만 표시)
 - **외부 스케줄 Import 검증**: 불러온 스케줄이 현재 설정된 지상국 용량을 초과하는지 자동 검사 및 경고
 - **사내 보안 DRM 우회 로더**: 사내 암호화 엑셀을 위한 `xlwings` 백엔드 지원
 
@@ -70,7 +73,8 @@ LEOP_Pass_Scheduler/
 │   ├── conflict_resolver.py         # 다목적 가중치 기반 충돌 해결 엔진 (다중 안테나 인지)
 │   ├── schedule_processor.py        # 충돌 그룹 식별 및 스케줄 정렬
 │   ├── config_manager.py            # UI 상태 및 규칙 config.json 관리
-│   ├── timezone_manager.py          # UTC / KST 타임존 변환
+│   ├── timezone_manager.py          # UTC / KST 타임존 변환, UTC+KST 동시 표시 모드
+│   ├── pass_filters.py              # 필터(근무시간/최소 앙각/최소 지속시간) 상태 상수 및 공용 판정 함수
 │   ├── color_manager.py             # 지상국/위성 고유 컬러 매핑
 │   ├── tle_fetcher.py               # CelesTrak API 통신
 │   └── exporter.py                  # Excel, CSV, YAML 내보내기 (지상국 용량 정보 포함)

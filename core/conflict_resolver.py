@@ -1,4 +1,5 @@
 from core.scheduler import resolve_station_group_with_capacity
+from core.pass_filters import CALC_STAGE_FILTERED_STATUSES, STATUS_SHIFT_BLOCKED
 
 
 def resolve_conflicts(passes, weights=None, sat_priorities=None, 
@@ -75,9 +76,15 @@ def resolve_conflicts(passes, weights=None, sat_priorities=None,
         curr_count = sat_selected_counts.get(sat_clean, 0)
         max_limit = max_pass_targets.get(sat_clean, 0)
 
+        # 💡 계산 단계에서 이미 앙각/지속시간 필터로 제외된 패스는 Auto Resolve에서도 절대
+        #    다시 선택하지 않습니다 (이 패스들은 충돌 그룹이 없어서 이 루프로 들어옵니다).
+        if p.get('status') in CALC_STAGE_FILTERED_STATUSES:
+            p['selected'] = False
+            continue
+
         if is_pass_eligible is not None and not is_pass_eligible(p):
             p['selected'] = False
-            p['status'] = "Shift Hours Blocked"
+            p['status'] = STATUS_SHIFT_BLOCKED
             continue
 
         if max_limit > 0 and curr_count >= max_limit:
